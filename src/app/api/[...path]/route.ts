@@ -1,3 +1,4 @@
+import { matchExtractedContact } from '@/lib/contactMatch';
 import { validSummaryTime } from '@/lib/dailySummary';
 import { protectRequest, protectAuth, protectUserBudget, readJsonLimited, securityResponse } from '@/lib/abuse';
 import { validReminder } from '@/lib/reminders';
@@ -93,9 +94,7 @@ async function handlePOST(req:NextRequest,{params}:Context) {
       await protectUserBudget(user.id,'extract');
       const result=await extract(transcript);
       const contacts=rows<{id:string;name:string}>('SELECT id,name FROM contacts WHERE user_id=?',user.id);
-      const normalized=(s:string)=>s.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
-      const matched=contacts.find(c=>normalized(c.name)===normalized(result.contactName))||contacts.find(c=>normalized(c.name).includes(normalized(result.contactName))&&result.contactName.length>=3);
-      return json({...result,matchedContactId:matched?.id||null});
+      return json({...result, matchedContactId: matchExtractedContact(result.contactName, contacts)});
     }
     if(path==='save') {
       const transcript=clean(body.transcript), summary=clean(body.summary);
