@@ -14,6 +14,7 @@ import { clearSession, currentUser, passwordHash, passwordValid, setSession } fr
 import { cloud, dataOrThrow } from './cloud';
 import { ensureCloudSettings, enqueueCloudSheetEvent, flushCloudSheetOutbox, getCloudSettings, getCloudTranscriptionProvider } from './cloudSettings';
 import { extract, type DraftAction } from './extract';
+import { matchExtractedContact } from './contactMatch';
 import { defaultSttProvider, sttConfigured, sttLabel, type SttProvider } from './stt';
 
 type Context={params:Promise<{path:string[]}>};
@@ -121,10 +122,11 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
     if(path==='extract'){
       const transcript=clean(body.transcript);if(transcript.length<3||transcript.length>10000)return error('Enter a note between 3 and 10,000 characters.');
       await protectUserBudget(user.id,'extract');
-      const result=await extract(transcript);const contacts=await contactsFor(user.id);
-      const normalized=(value:string)=>value.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
-      const matched=contacts.find(c=>normalized(c.name)===normalized(result.contactName))||contacts.find(c=>normalized(c.name).includes(normalized(result.contactName))&&result.contactName.length>=3);
-      return response({...result,matchedContactId:matched?.id||null});
+      const [result, contacts] = await Promise.all([
+        extract(transcript),
+        cloud().from('recall_contacts').select('id,name').eq('user_id',user.id).then(dataOrThrow),
+      ]);
+      return response({...result, matchedContactId: matchExtractedContact(result.contactName, contacts)});
     }
     if(path==='save'){
       const transcript=clean(body.transcript),summary=clean(body.summary);

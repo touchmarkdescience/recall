@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { DateTime } from 'luxon';
 import { localExtract, naturalExtract, parseIST, templateExtract } from '../src/lib/extract.ts';
 import { appendTranscript } from '../src/lib/transcription.ts';
+import { matchExtractedContact } from '../src/lib/contactMatch.ts';
 
 const now = new Date('2026-11-03T18:30:00Z'); // 4 Nov 2026, 00:00 IST
 const day = text => DateTime.fromISO(parseIST(text, now)).setZone('Asia/Kolkata').toISODate();
@@ -204,3 +205,11 @@ const complexTamil=createReviewDraft('நாளைக்கு 3 மணிக்
 
 const englishBare=createReviewDraft('Tomorrow I have a meeting with Karthikeyan at 3',evening);assert.equal(englishBare.actions[0].timeAmbiguity,'period');assert(englishBare.actions[0].timeChoices.includes('2026-11-19T09:30:00.000Z'));
 const englishAfternoon=createReviewDraft('Tomorrow I have a meeting with Karthikeyan at 3 in the afternoon',evening);assert.equal(englishAfternoon.actions[0].dueAt,'2026-11-19T09:30:00.000Z');
+
+const similarContact = { id: 'other', name: 'Anand Office' };
+const exactContact = { id: 'expected', name: 'Anand' };
+assert.equal(matchExtractedContact('Anand', [similarContact]), null);
+assert.equal(matchExtractedContact(' anand ', [similarContact, exactContact]), 'expected');
+assert.equal(matchExtractedContact('Anand', [exactContact, { ...exactContact, id: 'duplicate' }]), null);
+assert.equal(matchExtractedContact('', [exactContact]), null);
+console.log('Extracted contact matches require a unique whole name');
