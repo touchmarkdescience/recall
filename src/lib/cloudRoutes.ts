@@ -100,6 +100,7 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
     await protectRequest(req);
     const body=await readJsonLimited(req);
     await protectAuth(req,path,body);
+    const requestChecked = performance.now();
     if(path==='register'){
       const email=clean(body.email).toLowerCase(),name=clean(body.name),password=String(body.password||'');
       if(!/^\S+@\S+\.\S+$/.test(email)||!name||name.length>120||email.length>254||password.length>1024||password.length<8)return error('Enter a name, valid email, and password of at least 8 characters.');
@@ -122,11 +123,38 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
     if(path==='extract'){
       const transcript=clean(body.transcript);if(transcript.length<3||transcript.length>10000)return error('Enter a note between 3 and 10,000 characters.');
       await protectUserBudget(user.id,'extract');
+      const budgetChecked = performance.now();
+      let providerDuration = 0;
+      let parsedAt = budgetChecked;
+      let loadedContactsAt = budgetChecked;
       const [result, contacts] = await Promise.all([
-        extract(transcript),
-        cloud().from('recall_contacts').select('id,name').eq('user_id',user.id).then(dataOrThrow),
+        extract(transcript, duration => { providerDuration = duration; })
+          .then(result => {
+            parsedAt = performance.now();
+            return result;
+          }),
+        cloud().from('recall_contacts').select('id,name').eq('user_id',user.id)
+          .then(dataOrThrow)
+          .then(contacts => {
+            loadedContactsAt = performance.now();
+            return contacts;
+          }),
       ]);
-      return response({...result, matchedContactId: matchExtractedContact(result.contactName, contacts)});
+      const matchedContactId = matchExtractedContact(result.contactName, contacts);
+      const timing = {
+        request: requestChecked - started,
+        auth: authorized - requestChecked,
+        budget: budgetChecked - authorized,
+        extract: parsedAt - budgetChecked,
+        provider: providerDuration,
+        contacts: loadedContactsAt - budgetChecked,
+        total: performance.now() - started,
+      };
+      const resultResponse = response({...result, matchedContactId});
+      resultResponse.headers.set('Cache-Control', 'no-store');
+      resultResponse.headers.set('Server-Timing', Object.entries(timing)
+        .map(([stage, duration]) => `${stage};dur=${Math.round(duration)}`).join(', '));
+      return resultResponse;
     }
     if(path==='save'){
       const transcript=clean(body.transcript),summary=clean(body.summary);

@@ -39,7 +39,7 @@ async function aiExtract(transcript: string): Promise<Record<string, unknown>> {
   throw new Error('No AI provider configured');
 }
 
-export async function extract(transcript: string): Promise<Extraction> {
+export async function extract(transcript: string, onProviderTiming?: (duration: number) => void): Promise<Extraction> {
   const quick=fastExtract(transcript);if(quick)return quick;
   const templated=templateExtract(transcript);
   if(templated) return templated;
@@ -47,10 +47,13 @@ export async function extract(transcript: string): Promise<Extraction> {
   if(natural) return natural;
   if(!process.env.GEMINI_API_KEY && !process.env.OPENAI_API_KEY) return localExtract(transcript);
   let parsed: Record<string, unknown> = {};
+  const providerStarted = performance.now();
   try {
     parsed = await aiExtract(transcript);
   } catch {
     return localExtract(transcript);
+  } finally {
+    onProviderTiming?.(performance.now() - providerStarted);
   }
   const actions: DraftAction[] = Array.isArray(parsed.actions)
     ? (parsed.actions as Record<string, unknown>[]).slice(0, 10).filter(a => a && ['follow_up', 'reminder', 'meeting'].includes(String(a.kind)) && typeof a.title === 'string' && a.title.trim()).map(a => ({
