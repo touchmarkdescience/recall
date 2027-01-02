@@ -2,7 +2,14 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "src/app/api/extract/route.ts": {
-      "regions": ["bom1"]
+      "regions": [
+        "bom1"
+      ]
+    },
+    "src/app/api/save/route.ts": {
+      "regions": [
+        "bom1"
+      ]
     }
   }
 }
