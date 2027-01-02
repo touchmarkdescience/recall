@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="voice_reminder"
+        android:shortcutShortLabel="@string/recall_voice_reminder_short"
+        android:shortcutLongLabel="@string/recall_voice_reminder_label">
+        <intent
+            android:action="com.touchmarkdes.recall.action.DICTATE_REMINDER"
+            android:targetPackage="com.touchmarkdes.recall"
+            android:targetClass="com.example.recall_mobile.MainActivity" />
+    </shortcut>
+</shortcuts>

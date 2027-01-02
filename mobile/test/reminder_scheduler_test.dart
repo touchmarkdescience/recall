@@ -34,7 +34,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('dexterous.com/flutter/local_notifications');
   late Map<int, Map<String, dynamic>> pending;
-  bool fail = false;
+  bool fail = false, notificationsEnabled = true;
   setUp(() {
     FlutterSecureStorage.setMockInitialValues({'session': 'test-token'});
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -48,7 +48,7 @@ void main() {
             case 'initialize':
               return true;
             case 'areNotificationsEnabled':
-              return true;
+              return notificationsEnabled;
             case 'canScheduleExactNotifications':
               return true;
             case 'getNotificationChannels':
@@ -73,6 +73,7 @@ void main() {
           return null;
         });
     fail = false;
+    notificationsEnabled = true;
   });
   tearDown(() {
     debugDefaultTargetPlatformOverride = null;
@@ -119,6 +120,50 @@ void main() {
       expect(pending, isEmpty);
     },
   );
+  test('Any time follow-ups need no date fix or phone alert', () async {
+    final scheduler = LocalReminders();
+    notificationsEnabled = false;
+    await scheduler.initialize();
+    final followUps = [
+      RecallAction({
+        'id': 'date-only',
+        'kind': 'follow_up',
+        'dueAt': DateTime.now().toIso8601String(),
+        'timeSpecified': 0,
+      }),
+      RecallAction({'id': 'older-unscheduled', 'kind': 'follow_up'}),
+      RecallAction({
+        'id': 'completed-reminder',
+        'kind': 'reminder',
+        'status': 'done',
+      }),
+    ];
+    await scheduler.sync('account', followUps);
+    expect(scheduler.missingRequiredTimeCount, 0);
+    expect(scheduler.phoneWarning, isNull);
+    expect(pending, isEmpty);
+
+    final timed = actions().first;
+    await scheduler.sync('account', [...followUps, timed]);
+    expect(scheduler.phoneWarning, 'Notifications are off on this phone.');
+    notificationsEnabled = true;
+    await scheduler.sync('account', [...followUps, timed]);
+    expect(scheduler.phoneWarning, isNull);
+    expect(pending.length, 1);
+
+    final legacyMeeting = RecallAction({
+      'id': 'missing-meeting-time',
+      'kind': 'meeting',
+      'timeSpecified': false,
+    });
+    await scheduler.sync('account', [...followUps, legacyMeeting]);
+    expect(scheduler.missingRequiredTimeCount, 1);
+    expect(scheduler.phoneWarning, isNull);
+    expect(pending, isEmpty);
+    await scheduler.clear();
+    expect(scheduler.missingRequiredTimeCount, 0);
+  });
+
   test('Scheduling errors are visible rather than silently ignored', () async {
     final scheduler = LocalReminders();
     await scheduler.initialize();

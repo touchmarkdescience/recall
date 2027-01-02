@@ -53,6 +53,31 @@ Map<String, dynamic> extraction() => {
 void main() {
   setUpAll(tz_data.initializeTimeZones);
   testWidgets(
+    'Review keeps the spoken name when the server matched a different contact',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ReviewPage(
+            api: ReviewApi(),
+            transcript: 'Follow up with Anand today',
+            extracted: {
+              'contactName': 'Anand',
+              'matchedContactId': 'other',
+              'actions': <Map<String, dynamic>>[],
+            },
+            contacts: [
+              RecallContact({'id': 'other', 'name': 'Anand Office'}),
+            ],
+            onSaved: () async {},
+          ),
+        ),
+      );
+      expect(find.text('Anand'), findsOneWidget);
+      expect(find.text('Anand Office'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'Compact review edits person/action and saves the actual values',
     (tester) async {
       final api = ReviewApi();

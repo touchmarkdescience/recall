@@ -128,10 +128,12 @@ class SpeechTextBuffer {
 /// One user-controlled capture window containing multiple OS speech sessions.
 class SpeechCapture extends ChangeNotifier {
   final SpeechInput input;
+  final bool cumulativeResults;
   final void Function(String) onText;
   final void Function(double) onLevel;
   SpeechCapture({
     required this.input,
+    this.cumulativeResults = false,
     required this.onText,
     required this.onLevel,
   });
@@ -201,7 +203,11 @@ class SpeechCapture extends ChangeNotifier {
           received = true;
           _emptyCycles = 0;
         }
-        _text.accept(words);
+        if (cumulativeResults) {
+          if (words.trim().isNotEmpty) _text.partial = words.trim();
+        } else {
+          _text.accept(words);
+        }
         onText(_text.text);
       },
       onLevel: (level) {

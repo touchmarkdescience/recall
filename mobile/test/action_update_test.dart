@@ -56,6 +56,48 @@ class GatedIdentityApi extends DelayedApi {
 void main() {
   setUpAll(tz_data.initializeTimeZones);
   testWidgets(
+    'New save displays the committed action without a full dashboard read',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({
+        'seen_onboarding_v2': 'yes',
+        'session': 'test-token',
+      });
+      final api = DelayedApi();
+      await tester.pumpWidget(MaterialApp(home: Root(client: api)));
+      await tester.pumpAndSettle();
+      final initialReads = api.reads.length;
+      await tester.tap(find.text('Add manually'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, 'Check the pilot');
+      await tester.tap(find.byKey(const ValueKey('save-note')));
+      await tester.pump();
+      expect(find.text('Saved to Recall.'), findsNothing);
+      api.update.complete({
+        'ok': true,
+        'snapshot': {
+          'contact': null,
+          'actions': [
+            {
+              'id': 'saved',
+              'title': 'Check the pilot',
+              'kind': 'follow_up',
+              'status': 'pending',
+              'timeSpecified': false,
+              'createdAt': DateTime.now().toIso8601String(),
+            },
+          ],
+        },
+      });
+      await tester.pumpAndSettle();
+      expect(api.reads.length, initialReads);
+      expect(find.text('Saved to Recall.'), findsOneWidget);
+      await tester.tap(find.text('Actions'));
+      await tester.pumpAndSettle();
+      expect(find.text('Check the pilot'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'Dashboard starts while identity is loading; no partial account is shown',
     (tester) async {
       FlutterSecureStorage.setMockInitialValues({

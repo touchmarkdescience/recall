@@ -16,8 +16,12 @@ val uploadProperties = Properties().apply {
     if (config.exists()) config.inputStream().use { load(it) }
 }
 val releaseAppId = releaseProperties.getProperty("applicationId", "com.touchmarkdes.recall")
+val tinyAsrPilotDir = providers.environmentVariable("RECALL_TINYASR_PILOT_DIR").orNull
 val unsignedAudit = providers.gradleProperty("recallUnsignedAudit").orNull == "true"
 val releaseRequested = gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
+require(!releaseRequested || tinyAsrPilotDir == null) {
+    "TinyASR pilot assets are only supported in the separate debug app."
+}
 if (releaseRequested && !unsignedAudit) {
     require(releaseAppId != "com.example.recall_mobile" && !releaseAppId.contains("yourcompany")) {
         "Set a team-owned applicationId in android/release.properties before release."
@@ -48,6 +52,13 @@ android {
         versionName = flutter.versionName
     }
 
+    if (tinyAsrPilotDir != null) {
+        sourceSets.getByName("main") {
+            assets.srcDir(file(tinyAsrPilotDir).resolve("assets"))
+            jniLibs.srcDir(file(tinyAsrPilotDir).resolve("jniLibs"))
+        }
+    }
+
     signingConfigs {
         if (uploadProperties.getProperty("storeFile") != null) {
             create("upload") {
@@ -59,6 +70,9 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (tinyAsrPilotDir != null) applicationIdSuffix = ".sttpilot"
+        }
         release {
             signingConfig = if (unsignedAudit) null else signingConfigs.findByName("upload")
         }
