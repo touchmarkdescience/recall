@@ -1,20 +1,27 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:intl/intl.dart';
 import 'speech_capture.dart';
+import 'android_tinyasr.dart';
+import 'voice_review.dart';
 import 'signup_protection.dart';
 import 'package:timezone/timezone.dart' as tz;
 import 'local_reminders.dart';
+import 'how_to_use.dart';
 import 'recall_api.dart';
 import 'action_view.dart';
 import 'onboarding_art.dart';
 import 'recall_ui.dart';
 import 'reminder_time.dart';
+import 'assistant_action.dart';
+import 'android_voice_reminder.dart';
 import 'account_settings.dart';
+import 'watch_companion.dart';
 
 const ink = Color(0xff173c34),
     mint = Color(0xffe9f4ed),
@@ -115,10 +122,20 @@ class Root extends StatefulWidget {
 
 class _RootState extends State<Root> with WidgetsBindingObserver {
   late final RecallApi api;
+  late final WatchCompanion watch;
+  static const assistantChannel = MethodChannel('recall/assistant');
+  static const androidVoiceChannel = MethodChannel('recall/android_voice');
+  bool androidVoiceOpen = false;
+  late final Future<void> startup;
+  late final Future<String?> appVersion;
+  bool assistantSaving = false;
   String? userId, userName;
   List<RecallAction> actions = [];
   List<RecallContact> contacts = [];
   bool loading = true, onboarding = false;
+  int dashboardRevision = 0;
+  bool tinyAsrEnabled = false;
+  bool tinyAsrSettingBusy = false;
   String? startupError;
   int tab = 0;
   ActionFilter actionFilter = ActionFilter.open;
@@ -186,12 +203,190 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     reminders.addListener(reminderChanged);
     reminders.onNotificationAction = refreshNotificationActions;
-    api = widget.client ?? RecallApi(null);
-    bootstrap();
+    api = widget.client ?? RecallApi(null, reuseConnection: true);
+    watch = WatchCompanion(
+      storage: storage,
+      reminders: reminders,
+      activeAccount: () => userId,
+      onChanged: refreshNotificationActions,
+    );
+    watch.addListener(watchChanged);
+    watch.start();
+    appVersion = installedAppVersion();
+    startup = bootstrap();
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      assistantChannel.setMethodCallHandler(handleAssistantCall);
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
+      androidVoiceChannel.setMethodCallHandler((call) async {
+        if (call.method != 'reminderRequested') throw MissingPluginException();
+        unawaited(openRequestedAndroidReminder());
+      });
+      unawaited(openRequestedAndroidReminder());
+    }
+  }
+
+  Future<String?> installedAppVersion() async {
+    try {
+      return await const MethodChannel(
+        'recall/device_settings',
+      ).invokeMethod<String>('appVersion');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<void> openRequestedAndroidReminder() async {
+    try {
+      final requested = await androidVoiceChannel.invokeMethod<bool>(
+        'takeReminderRequest',
+      );
+      if (requested != true || androidVoiceOpen) return;
+      androidVoiceOpen = true;
+      try {
+        await startup;
+        if (!mounted) return;
+        final account = userId;
+        final token = api.token;
+        if (account == null || token == null) {
+          if (startupError == null) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Sign in to Recall, then try the voice command again.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => AndroidVoiceReminder(
+              listen: (prompt) => androidVoiceChannel.invokeMethod<String>(
+                'listenForReminder',
+                prompt,
+              ),
+              save: (words) async {
+                if (account != userId || token != api.token) return 'signIn';
+                return saveAssistantTranscript(words, reminderOnly: true);
+              },
+            ),
+          ),
+        );
+      } finally {
+        androidVoiceOpen = false;
+      }
+    } on MissingPluginException {
+      // The native bridge is present only in the Android Runner.
+    } on PlatformException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open the voice reminder.')),
+        );
+      }
+    }
+  }
+
+  Future<Object> handleAssistantCall(MethodCall call) async {
+    if (call.method != 'create') throw MissingPluginException();
+    return saveAssistantTranscript(call.arguments as String? ?? '');
+  }
+
+  Future<Object> saveAssistantTranscript(
+    String words, {
+    bool reminderOnly = false,
+  }) async {
+    final spoken = words.trim();
+    final transcript = reminderOnly
+        ? androidReminderTranscript(spoken)
+        : spoken;
+    if (transcript == null || spoken.length < 3 || transcript.length > 10000) {
+      return 'clarify';
+    }
+    if (assistantSaving) return 'busy';
+    assistantSaving = true;
+    try {
+      await startup;
+      final account = userId;
+      final token = api.token;
+      if (!mounted || account == null || token == null) {
+        return startupError == null ? 'signIn' : 'starting';
+      }
+      final reference = DateTime.now();
+      final extracted = await api.post('extract', {'transcript': transcript});
+      final payload = prepareAssistantSave(extracted, transcript, reference);
+      if (payload == null) return 'clarify';
+      if (!mounted || account != userId || token != api.token) return 'signIn';
+      final savedActions = payload['actions'] as List<Map<String, dynamic>>;
+      if (reminderOnly &&
+          (savedActions.length != 1 ||
+              savedActions.single['kind'] != 'reminder' ||
+              savedActions.single['timeSpecified'] != true)) {
+        return 'clarify';
+      }
+      final confirmation = assistantSaveConfirmation(savedActions, reference);
+      final saved = await api.post('save', payload);
+      if (saved['ok'] != true) return 'failed';
+      final timed = savedActions.any(
+        (action) => action['timeSpecified'] == true,
+      );
+      var alertStatus = '';
+      if (mounted && account == userId && token == api.token) {
+        try {
+          await load();
+          if (timed && reminders.error != null) {
+            alertStatus = 'check';
+          } else if (timed && !reminders.enabled) {
+            alertStatus = 'off';
+          }
+        } catch (_) {
+          if (timed) alertStatus = 'check';
+        }
+      }
+      return {'confirmation': confirmation, 'alerts': alertStatus};
+    } on RecallApiError catch (error) {
+      return error.status == 401 ? 'signIn' : 'failed';
+    } catch (_) {
+      return 'failed';
+    } finally {
+      assistantSaving = false;
+    }
   }
 
   void reminderChanged() {
     if (mounted) setState(() {});
+    if (userId != null) {
+      unawaited(
+        watch
+            .synchronize(
+              userId!,
+              actions.where((a) => !pendingUpdates.containsKey(a.id)).toList(),
+            )
+            .catchError((_) {}),
+      );
+    }
+  }
+
+  void watchChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void openWatchNote(WatchNote draft) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CapturePage(
+          api: api,
+          contacts: contacts,
+          initialText: draft.text,
+          onSaved: () async {
+            await watch.removeNote(draft.id);
+            await load();
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> refreshNotificationActions() async {
@@ -222,15 +417,26 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      assistantChannel.setMethodCallHandler(null);
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
+      androidVoiceChannel.setMethodCallHandler(null);
+    }
     reminders.removeListener(reminderChanged);
     reminders.onNotificationAction = null;
+    watch.removeListener(watchChanged);
+    watch.dispose();
+    if (widget.client == null) api.close();
     super.dispose();
   }
 
   Future<void> bootstrap() async {
     final seen = await storage.read(key: 'seen_onboarding_v2');
     final token = await storage.read(key: 'session');
-    if (token == null) await reminders.clear();
+    if (token == null) {
+      await reminders.clear();
+      await watch.disconnect();
+    }
     if (!mounted) return;
     if (seen != 'yes') {
       setState(() {
@@ -249,6 +455,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
           await reminders.clear();
           await storage.delete(key: 'session');
           api.token = null;
+          await watch.disconnect();
         } else {
           if (mounted) {
             setState(() {
@@ -264,14 +471,26 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
   }
 
   Future<void> load() async {
+    final revision = dashboardRevision;
+    final token = api.token;
+    bool isCurrent() =>
+        mounted && revision == dashboardRevision && api.token == token;
     final snapshots = await Future.wait([api.get('me'), api.get('dashboard')]);
+    if (!isCurrent()) return;
     final me = snapshots[0];
     final user = me['user'] as Map?;
     if (user == null) throw RecallApiError('Please sign in.', 401);
     final account = '${user['id']}';
+    final savedTinyAsr = !androidSpeechPilot
+        ? false
+        : userId == account
+        ? tinyAsrEnabled
+        : await storage.read(key: 'tinyasr_opt_in_$account') == 'yes';
+    if (!isCurrent()) return;
     if (pendingAccount != account) {
       pendingUpdates.clear();
       final stored = await storage.read(key: 'pending_updates_$account');
+      if (!isCurrent()) return;
       if (stored != null) {
         pendingUpdates.addAll(
           Map<String, String>.from(jsonDecode(stored) as Map),
@@ -287,10 +506,11 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
         .map((v) => RecallContact(Map<String, dynamic>.from(v as Map)))
         .toList();
     await reminders.reconcileNotificationActions(account, nextActions, api);
-    if (!mounted) return;
+    if (!isCurrent()) return;
     setState(() {
       userId = '${user['id']}';
       userName = '${user['name']}';
+      tinyAsrEnabled = savedTinyAsr;
       actions = nextActions;
       contacts = nextContacts;
       loading = false;
@@ -300,9 +520,79 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
       userId!,
       nextActions.where((a) => !pendingUpdates.containsKey(a.id)).toList(),
     );
+    if (!isCurrent()) return;
+    await watch
+        .synchronize(
+          account,
+          nextActions.where((a) => !pendingUpdates.containsKey(a.id)).toList(),
+        )
+        .catchError((_) {});
     for (final entry in pendingUpdates.entries.toList()) {
       unawaited(sendUpdate(entry.key, entry.value));
     }
+  }
+
+  bool applySavedNote(Map<String, dynamic> result) {
+    final account = userId;
+    final snapshot = result['snapshot'];
+    if (account == null || !mounted || snapshot is! Map) return false;
+    final savedActions = snapshot['actions'];
+    final savedContact = snapshot['contact'];
+    if (savedActions is! List ||
+        savedActions.any(
+          (item) =>
+              item is! Map ||
+              item['id'] is! String ||
+              (item['id'] as String).isEmpty,
+        ) ||
+        (savedContact != null &&
+            (savedContact is! Map || savedContact['id'] is! String))) {
+      return false;
+    }
+    final additions = savedActions
+        .map((item) => RecallAction(Map<String, dynamic>.from(item as Map)))
+        .toList();
+    final contact = savedContact == null
+        ? null
+        : RecallContact(Map<String, dynamic>.from(savedContact as Map));
+    final ids = additions.map((item) => item.id).toSet();
+    dashboardRevision++;
+    setState(() {
+      actions = [
+        ...actions.where((item) => !ids.contains(item.id)),
+        ...additions,
+      ];
+      if (contact != null) {
+        contacts = [
+          ...contacts.where((item) => item.id != contact.id),
+          contact,
+        ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      }
+    });
+    final pending = actions
+        .where((item) => !pendingUpdates.containsKey(item.id))
+        .toList();
+    // Use the same serialized scheduler and account-scoped Watch sync as load().
+    final revision = dashboardRevision;
+    unawaited(
+      reminders
+          .sync(account, pending)
+          .then((_) async {
+            if (!mounted ||
+                userId != account ||
+                dashboardRevision != revision) {
+              return;
+            }
+            await watch.synchronize(
+              account,
+              actions
+                  .where((item) => !pendingUpdates.containsKey(item.id))
+                  .toList(),
+            );
+          })
+          .catchError((_) {}),
+    );
+    return true;
   }
 
   Future<void> signIn(
@@ -330,7 +620,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
   }
 
   Future<void> signOut() async {
-    if (pendingUpdates.isNotEmpty) {
+    if (assistantSaving || pendingUpdates.isNotEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -340,6 +630,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
       );
       return;
     }
+    await watch.disconnect();
     try {
       await api.post('logout', {});
     } catch (_) {}
@@ -349,6 +640,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
     setState(() {
       userId = null;
       userName = null;
+      tinyAsrEnabled = false;
       actions = [];
       contacts = [];
       tab = 0;
@@ -356,7 +648,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
   }
 
   Future<void> deleteAccount(String password) async {
-    if (pendingUpdates.isNotEmpty) {
+    if (assistantSaving || pendingUpdates.isNotEmpty) {
       throw StateError(
         'Wait for your actions to finish updating before deleting your account.',
       );
@@ -365,6 +657,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
       'password': password,
       'confirmation': 'DELETE',
     });
+    await watch.deleteAccountData();
     await reminders.clear();
     await storage.delete(key: 'session');
     await storage.delete(key: 'pending_updates_$userId');
@@ -375,6 +668,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
     setState(() {
       userId = null;
       userName = null;
+      tinyAsrEnabled = false;
       actions = [];
       contacts = [];
       tab = 0;
@@ -411,6 +705,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
         transcript: '',
         contacts: contacts,
         onSaved: load,
+        onCommitted: applySavedNote,
         extracted: {
           'contactName': action?.contactName ?? '',
           'summary': action?.title ?? '',
@@ -428,9 +723,42 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
     ),
   );
 
+  Future<void> setTinyAsrEnabled(bool enabled) async {
+    final account = userId;
+    if (!androidSpeechPilot || account == null || tinyAsrSettingBusy) return;
+    tinyAsrSettingBusy = true;
+    try {
+      await storage.write(
+        key: 'tinyasr_opt_in_$account',
+        value: enabled ? 'yes' : 'no',
+      );
+      if (mounted && userId == account) {
+        setState(() => tinyAsrEnabled = enabled);
+      }
+    } catch (_) {
+      if (mounted && userId == account) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not save the voice setting.')),
+        );
+      }
+    } finally {
+      tinyAsrSettingBusy = false;
+    }
+  }
+
+  void openHowToUse() => Navigator.of(
+    context,
+  ).push(MaterialPageRoute(builder: (_) => HowToUsePage(onSpeak: openCapture)));
+
   void openCapture() => Navigator.of(context).push(
     MaterialPageRoute(
-      builder: (_) => CapturePage(api: api, contacts: contacts, onSaved: load),
+      builder: (_) => CapturePage(
+        api: api,
+        contacts: contacts,
+        onSaved: load,
+        onCommitted: applySavedNote,
+        useTinyAsr: tinyAsrEnabled,
+      ),
     ),
   );
   @override
@@ -473,6 +801,8 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
       );
     }
     if (userId == null) return AuthPage(onSubmit: signIn);
+    final phoneReminderWarning = reminders.phoneWarning;
+    final missingRequiredTime = reminders.missingRequiredTimeCount;
     final visibleActions = actions
         .where((a) => !pendingUpdates.containsKey(a.id))
         .toList();
@@ -484,6 +814,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
         actions: visibleActions,
         onRefresh: load,
         onReminderSettings: () => setState(() => tab = 3),
+        onHowToUse: openHowToUse,
         onOpenActions: (filter) => setState(() {
           actionFilter = filter;
           tab = 1;
@@ -503,6 +834,10 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
       PeoplePage(api: api, contacts: contacts, actions: visibleActions),
       SettingsPage(
         name: userName ?? '',
+        onHowToUse: openHowToUse,
+        tinyAsrEnabled: tinyAsrEnabled,
+        onTinyAsrChanged: androidSpeechPilot ? setTinyAsrEnabled : null,
+        appVersion: appVersion,
         onSignOut: signOut,
         onDelete: deleteAccount,
         onNotifications: () async {
@@ -517,6 +852,19 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
         bottom: false,
         child: Column(
           children: [
+            if (watch.notes.isNotEmpty)
+              ListTile(
+                tileColor: mint,
+                leading: const Icon(Icons.watch),
+                title: Text(
+                  '${watch.notes.length} Watch note${watch.notes.length == 1 ? '' : 's'} ready',
+                ),
+                subtitle: const Text(
+                  'Review names, dates and reminders before saving.',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => openWatchNote(watch.notes.first),
+              ),
             if (pendingUpdates.isNotEmpty)
               Container(
                 color: mint,
@@ -540,11 +888,7 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
               ),
             if (reminders.ready &&
                 actions.any((a) => a.status == 'pending') &&
-                (!reminders.enabled ||
-                    !reminders.exact ||
-                    reminders.channelBlocked ||
-                    reminders.error != null ||
-                    reminders.untimedCount > 0))
+                (phoneReminderWarning != null || missingRequiredTime > 0))
               Container(
                 color: const Color(0xfffff2dd),
                 padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
@@ -552,21 +896,14 @@ class _RootState extends State<Root> with WidgetsBindingObserver {
                   children: [
                     Expanded(
                       child: Text(
-                        !reminders.enabled || reminders.channelBlocked
-                            ? 'Notifications are off on this phone.'
-                            : !reminders.exact
-                            ? 'Precise alarms are off; reminder timing may be delayed.'
-                            : reminders.error ??
-                                  '${reminders.untimedCount} action${reminders.untimedCount == 1 ? ' needs' : 's need'} a reminder time.',
+                        phoneReminderWarning ??
+                            '$missingRequiredTime action${missingRequiredTime == 1 ? ' needs' : 's need'} a date and time.',
                         style: const TextStyle(fontSize: 12, color: ink),
                       ),
                     ),
                     TextButton(
                       onPressed: () => setState(() {
-                        if (!reminders.enabled ||
-                            !reminders.exact ||
-                            reminders.channelBlocked ||
-                            reminders.error != null) {
+                        if (phoneReminderWarning != null) {
                           tab = 3;
                         } else {
                           actionFilter = ActionFilter.open;
@@ -1084,6 +1421,20 @@ String formatDue(DateTime? date) => date == null
     ? 'No due date'
     : '${DateFormat('EEE, d MMM · h:mm a').format(tz.TZDateTime.from(date, tz.getLocation('Asia/Kolkata')))} IST';
 
+String formatAnyTime(DateTime date, DateTime now) {
+  final ist = tz.getLocation('Asia/Kolkata');
+  final current = tz.TZDateTime.from(now, ist);
+  final due = tz.TZDateTime.from(date, ist);
+  final today = tz.TZDateTime(ist, current.year, current.month, current.day);
+  final tomorrow = today.add(const Duration(days: 1));
+  final day = DateUtils.isSameDay(due, today)
+      ? 'Today'
+      : DateUtils.isSameDay(due, tomorrow)
+      ? 'Tomorrow'
+      : DateFormat('d MMM').format(due);
+  return '$day · Any time';
+}
+
 class PageHead extends StatelessWidget {
   final String eyebrow, title;
   const PageHead(this.eyebrow, this.title, {super.key});
@@ -1184,6 +1535,10 @@ class ActionCard extends StatelessWidget {
             Text(
               action.timeSpecified && action.dueAt != null
                   ? formatDue(action.dueAt)
+                  : action.kind == 'follow_up' &&
+                        !action.timeSpecified &&
+                        action.dueAt != null
+                  ? formatAnyTime(action.dueAt!, DateTime.now())
                   : 'Reminder time required',
               style: const TextStyle(fontSize: 16, color: muted),
             ),
@@ -1344,6 +1699,16 @@ class ActionCard extends StatelessWidget {
                                 ),
                               ],
                             )
+                          : action.kind == 'follow_up' &&
+                                !action.timeSpecified &&
+                                action.dueAt != null
+                          ? Text(
+                              formatAnyTime(action.dueAt!, DateTime.now()),
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: muted,
+                              ),
+                            )
                           : action.status != 'pending'
                           ? Text(
                               action.status == 'done'
@@ -1403,7 +1768,7 @@ class HomePage extends StatelessWidget {
   final List<RecallAction> actions;
   final Future<void> Function() onRefresh;
   final ValueChanged<ActionFilter> onOpenActions;
-  final VoidCallback? onReminderSettings;
+  final VoidCallback? onReminderSettings, onHowToUse;
   final Future<void> Function(RecallAction, String) onUpdate;
   const HomePage({
     super.key,
@@ -1413,6 +1778,7 @@ class HomePage extends StatelessWidget {
     required this.onOpenActions,
     required this.onUpdate,
     this.onReminderSettings,
+    this.onHowToUse,
     this.onAddManual,
     this.onEdit,
   });
@@ -1428,7 +1794,10 @@ class HomePage extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
         children: [
-          RecallBrand(onNotifications: onReminderSettings),
+          RecallBrand(
+            onNotifications: onReminderSettings,
+            onHowToUse: onHowToUse,
+          ),
           const SizedBox(height: 24),
           Text(
             'Good ${now.hour < 12
@@ -1965,13 +2334,21 @@ class PersonPage extends StatelessWidget {
 
 class SettingsPage extends StatelessWidget {
   final String name;
+  final Future<String?>? appVersion;
+  final bool tinyAsrEnabled;
+  final ValueChanged<bool>? onTinyAsrChanged;
   final VoidCallback onSignOut;
+  final VoidCallback? onHowToUse;
   final Future<void> Function(String)? onDelete;
   final Future<bool> Function() onNotifications;
   const SettingsPage({
     super.key,
     required this.name,
+    this.appVersion,
+    this.tinyAsrEnabled = false,
+    this.onTinyAsrChanged,
     required this.onSignOut,
+    this.onHowToUse,
     this.onDelete,
     required this.onNotifications,
   });
@@ -2026,6 +2403,35 @@ class SettingsPage extends StatelessWidget {
             ],
           ),
         ),
+        if (onHowToUse != null) ...[
+          const SizedBox(height: 16),
+          RecallSurface(
+            padding: EdgeInsets.zero,
+            child: ListTile(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+              ),
+              leading: const Icon(Icons.help_outline_rounded, color: ink),
+              title: const Text('How to use Recall'),
+              trailing: const Icon(Icons.chevron_right, color: ink),
+              onTap: onHowToUse,
+            ),
+          ),
+        ],
+        if (onTinyAsrChanged != null) ...[
+          const SizedBox(height: 16),
+          RecallSurface(
+            padding: EdgeInsets.zero,
+            child: SwitchListTile(
+              title: const Text('Use TinyASR for voice notes'),
+              subtitle: const Text(
+                'Experimental on-device recognition with name hints.',
+              ),
+              value: tinyAsrEnabled,
+              onChanged: onTinyAsrChanged,
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         RecallSurface(
           child: Column(
@@ -2070,11 +2476,11 @@ class SettingsPage extends StatelessWidget {
                     style: const TextStyle(fontSize: 13, color: muted),
                   ),
                 ),
-              if (reminders.untimedCount > 0)
+              if (reminders.missingRequiredTimeCount > 0)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
                   child: Text(
-                    '${reminders.untimedCount} older actions need a specific time. Open each action and set its reminder time.',
+                    'Set a date and time for pending meetings or reminders that are missing one.',
                     style: const TextStyle(
                       fontSize: 13,
                       color: Color(0xff9b6c27),
@@ -2200,22 +2606,42 @@ class SettingsPage extends StatelessWidget {
           label: const Text('Sign out'),
         ),
         AccountSettings(onDelete: onDelete),
+        if (appVersion != null)
+          FutureBuilder<String?>(
+            future: appVersion,
+            builder: (context, snapshot) => snapshot.data == null
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(top: 16),
+                    child: Text(
+                      'Version ${snapshot.data}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: muted, fontSize: 13),
+                    ),
+                  ),
+          ),
       ],
     ),
   );
 }
 
 class CapturePage extends StatefulWidget {
+  final String initialText;
+  final bool useTinyAsr;
   final SpeechInput? speechInput;
   final RecallApi api;
   final List<RecallContact> contacts;
   final Future<void> Function() onSaved;
+  final bool Function(Map<String, dynamic>)? onCommitted;
   const CapturePage({
     super.key,
     this.speechInput,
+    this.initialText = '',
+    this.useTinyAsr = false,
     required this.api,
     required this.contacts,
     required this.onSaved,
+    this.onCommitted,
   });
   @override
   State<CapturePage> createState() => _CapturePageState();
@@ -2223,7 +2649,8 @@ class CapturePage extends StatefulWidget {
 
 class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   final note = TextEditingController();
-  late final SpeechCapture capture;
+  late SpeechCapture capture;
+  bool get tinyAsr => androidSpeechPilot && widget.useTinyAsr;
   bool busy = false;
   bool get listening => capture.recording;
   int get seconds => capture.seconds;
@@ -2235,8 +2662,20 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    note.text = widget.initialText;
+    configureCapture();
+  }
+
+  void configureCapture() {
     capture = SpeechCapture(
-      input: widget.speechInput ?? PhoneSpeechInput(),
+      input:
+          widget.speechInput ??
+          (tinyAsr
+              ? TinyAsrSpeechInput(
+                  widget.contacts.map((contact) => contact.name),
+                )
+              : PhoneSpeechInput()),
+      cumulativeResults: tinyAsr,
       onText: (text) {
         if (!mounted) return;
         note.value = TextEditingValue(
@@ -2288,13 +2727,17 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     if (busy || capture.locked) return;
     setState(() => error = null);
     if (listening) {
-      await capture.stop();
+      if (androidSpeechPilot) {
+        await review(benchmark: Stopwatch()..start());
+      } else {
+        await capture.stop();
+      }
     } else {
       await capture.start(note.text);
     }
   }
 
-  Future<void> review() async {
+  Future<void> review({Stopwatch? benchmark}) async {
     if (busy) return;
     setState(() {
       busy = true;
@@ -2302,8 +2745,15 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     });
     await capture.stop();
     if (!mounted) return;
+    final speechMs = benchmark?.elapsedMilliseconds;
+    final engine = tinyAsr ? 'tinyasr' : 'android_speech';
     final transcript = note.text.trim();
     if (transcript.length < 3) {
+      if (benchmark != null) {
+        debugPrint(
+          'RecallStt engine=$engine outcome=no_transcript speech_ms=$speechMs',
+        );
+      }
       setState(() {
         error = 'Say or type a short note first.';
         busy = false;
@@ -2316,23 +2766,53 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     });
     try {
       final reference = DateTime.now();
-      final extracted = await widget.api.post('extract', {
-        'transcript': transcript,
-      });
+      final local = const bool.fromEnvironment('RECALL_LOCAL_VOICE_REVIEW')
+          ? localVoiceReview(transcript, reference)
+          : null;
+      final reviewData =
+          local ??
+          resolveReminderTiming(
+            await widget.api.post('extract', {'transcript': transcript}),
+            transcript,
+            reference,
+          );
       if (!mounted) return;
+      final extractionMs = benchmark == null
+          ? null
+          : benchmark.elapsedMilliseconds - speechMs!;
+      var frameScheduled = false;
       await Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (_) => ReviewPage(
-            api: widget.api,
-            transcript: transcript,
-            extracted: resolveReminderTiming(extracted, transcript, reference),
-            contacts: widget.contacts,
-            onSaved: widget.onSaved,
-          ),
+          builder: (_) {
+            if (benchmark != null && !frameScheduled) {
+              frameScheduled = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                benchmark.stop();
+                debugPrint(
+                  'RecallStt engine=$engine outcome=review speech_ms=$speechMs '
+                  'source=${local == null ? 'server' : 'local'} '
+                  'extract_ms=$extractionMs total_ms=${benchmark.elapsedMilliseconds}',
+                );
+              });
+            }
+            return ReviewPage(
+              api: widget.api,
+              transcript: transcript,
+              extracted: reviewData,
+              contacts: widget.contacts,
+              onSaved: widget.onSaved,
+              onCommitted: widget.onCommitted,
+            );
+          },
         ),
       );
     } catch (e) {
+      if (benchmark != null) {
+        debugPrint(
+          'RecallStt engine=$engine outcome=extract_failed speech_ms=$speechMs',
+        );
+      }
       if (mounted) setState(() => error = '$e');
     } finally {
       if (mounted) setState(() => busy = false);
@@ -2609,6 +3089,7 @@ class ReviewPage extends StatefulWidget {
   final Map<String, dynamic> extracted;
   final List<RecallContact> contacts;
   final Future<void> Function() onSaved;
+  final bool Function(Map<String, dynamic>)? onCommitted;
   const ReviewPage({
     super.key,
     this.manual = false,
@@ -2618,6 +3099,7 @@ class ReviewPage extends StatefulWidget {
     required this.extracted,
     required this.contacts,
     required this.onSaved,
+    this.onCommitted,
   });
   @override
   State<ReviewPage> createState() => _ReviewPageState();
@@ -2643,8 +3125,7 @@ class _ReviewPageState extends State<ReviewPage> {
     summary = TextEditingController(
       text: '${widget.extracted['summary'] ?? widget.transcript}',
     );
-    final match = widget.extracted['matchedContactId'] as String?;
-    matchedId = widget.contacts.any((c) => c.id == match) ? match : null;
+    matchedId = voiceReviewContactId(person.text, widget.contacts);
     drafts =
         (widget.existingAction == null
                 ? expandReminderActions(
@@ -2700,6 +3181,7 @@ class _ReviewPageState extends State<ReviewPage> {
       draft.dueAt = due;
       draft.timeSpecified = true;
       draft.choices.clear();
+      draft.scheduleWarning = null;
       error = null;
     });
   }
@@ -2871,14 +3353,16 @@ class _ReviewPageState extends State<ReviewPage> {
     });
     try {
       final reference = DateTime.now();
-      final extracted = await widget.api.post('extract', {
-        'transcript': transcriptText,
-      });
-      final result = resolveReminderTiming(
-        extracted,
-        transcriptText,
-        reference,
-      );
+      final local = const bool.fromEnvironment('RECALL_LOCAL_VOICE_REVIEW')
+          ? localVoiceReview(transcriptText, reference)
+          : null;
+      final result =
+          local ??
+          resolveReminderTiming(
+            await widget.api.post('extract', {'transcript': transcriptText}),
+            transcriptText,
+            reference,
+          );
       if (!mounted) return;
       setState(() {
         for (final draft in drafts) {
@@ -2893,10 +3377,7 @@ class _ReviewPageState extends State<ReviewPage> {
         timingNote = result['timingNote'] as String?;
         person.text = '${result['contactName'] ?? ''}';
         summary.text = '${result['summary'] ?? transcriptText}';
-        final matched = result['matchedContactId'] as String?;
-        matchedId = widget.contacts.any((contact) => contact.id == matched)
-            ? matched
-            : null;
+        matchedId = voiceReviewContactId(person.text, widget.contacts);
         needsExtraction = false;
       });
     } catch (e) {
@@ -2912,6 +3393,10 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 
   Future<void> editReminder(_Draft draft) async {
+    if (draft.anyTimeFollowUp) {
+      await pickDate(draft);
+      return;
+    }
     final value = await showModalBottomSheet<int>(
       context: context,
       isScrollControlled: true,
@@ -2993,6 +3478,7 @@ class _ReviewPageState extends State<ReviewPage> {
               transcript: '',
               contacts: widget.contacts,
               onSaved: widget.onSaved,
+              onCommitted: widget.onCommitted,
               extracted: {
                 'contactName': personLabel == 'Guest' ? '' : personLabel,
                 'matchedContactId': matchedId,
@@ -3022,6 +3508,7 @@ class _ReviewPageState extends State<ReviewPage> {
     _ => '$minutes min before',
   };
   String reminderValue(_Draft draft) {
+    if (draft.anyTimeFollowUp) return 'No alert';
     final label = reminderLabel(draft.reminderMinutes);
     if (draft.dueAt == null || !draft.timeSpecified) return label;
     final at = tz.TZDateTime.from(
@@ -3048,6 +3535,8 @@ class _ReviewPageState extends State<ReviewPage> {
       : 'Save ${actionKindLabel(drafts.first.kind).toLowerCase()}';
 
   Future<void> save() async {
+    if (busy) return;
+    final timing = androidSpeechPilot ? (Stopwatch()..start()) : null;
     if (widget.manual && drafts.isNotEmpty) {
       transcriptText = [
         drafts.first.title.text.trim(),
@@ -3067,22 +3556,34 @@ class _ReviewPageState extends State<ReviewPage> {
       setState(() => error = 'Enter a short summary.');
       return;
     }
+    final now = DateTime.now();
+    for (final draft in drafts) {
+      if (draft.scheduleWarning != null && draft.dueAt == null) {
+        setState(() => error = draft.scheduleWarning);
+        return;
+      }
+    }
     if (drafts.any(
-      (d) => d.choices.length > 1 || d.dueAt == null || !d.timeSpecified,
+      (d) =>
+          d.choices.length > 1 ||
+          (!d.anyTimeFollowUp && (d.dueAt == null || !d.timeSpecified)),
     )) {
       setState(
         () => error = 'Choose a date and time for every action before saving.',
       );
       return;
     }
-    if (drafts.any((d) => ![0, 10, 30, 60, 1440].contains(d.reminderMinutes))) {
+    if (drafts.any(
+      (d) =>
+          d.timeSpecified && ![0, 10, 30, 60, 1440].contains(d.reminderMinutes),
+    )) {
       setState(
         () => error =
             'Choose a reminder preset or add a separate timed reminder. Your text is kept.',
       );
       return;
     }
-    if (drafts.any((d) => !d.dueAt!.isAfter(DateTime.now()))) {
+    if (drafts.any((d) => d.timeSpecified && !d.dueAt!.isAfter(now))) {
       setState(() => error = 'Choose a future date and time for every action.');
       return;
     }
@@ -3091,7 +3592,11 @@ class _ReviewPageState extends State<ReviewPage> {
       error = null;
     });
     try {
-      if (drafts.isNotEmpty && reminders.ready && !reminders.enabled) {
+      final token = widget.api.token;
+      Map<String, dynamic>? committed;
+      if (drafts.any((d) => d.timeSpecified) &&
+          reminders.ready &&
+          !reminders.enabled) {
         await reminders.requestPermission();
       }
       if (widget.existingAction != null) {
@@ -3101,12 +3606,12 @@ class _ReviewPageState extends State<ReviewPage> {
           'status': 'pending',
           'title': draft.title.text.trim(),
           'kind': draft.kind,
-          'dueAt': draft.dueAt!.toIso8601String(),
-          'timeSpecified': true,
-          'reminderMinutes': draft.reminderMinutes,
+          'dueAt': draft.effectiveDue(now)?.toIso8601String(),
+          'timeSpecified': draft.timeSpecified,
+          'reminderMinutes': draft.timeSpecified ? draft.reminderMinutes : 0,
         });
       } else {
-        await widget.api.post('save', {
+        committed = await widget.api.post('save', {
           'transcript': transcriptText,
           'summary': summary.text.trim(),
           'contactId': matchedId ?? '',
@@ -3116,21 +3621,35 @@ class _ReviewPageState extends State<ReviewPage> {
                 (d) => {
                   'kind': d.kind,
                   'title': d.title.text.trim(),
-                  'dueAt': d.dueAt?.toIso8601String(),
+                  'dueAt': d.effectiveDue(now)?.toIso8601String(),
                   'timeSpecified': d.timeSpecified,
-                  'reminderMinutes': d.reminderMinutes,
+                  'reminderMinutes': d.timeSpecified ? d.reminderMinutes : 0,
                   'durationMinutes': 30,
                 },
               )
               .toList(),
         });
       }
-      await widget.onSaved();
+      final writeMs = timing?.elapsedMilliseconds;
+      if (!mounted || token != widget.api.token) return;
+      if (committed == null || widget.onCommitted?.call(committed) != true) {
+        await widget.onSaved();
+      }
       if (!mounted) return;
       Navigator.popUntil(context, (route) => route.isFirst);
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Saved to Recall.')));
+      if (timing != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          timing.stop();
+          debugPrint(
+            'RecallSaveTiming write_ms=$writeMs '
+            'refresh_ms=${timing.elapsedMilliseconds - writeMs!} '
+            'total_ms=${timing.elapsedMilliseconds}',
+          );
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -3357,8 +3876,13 @@ class _ReviewPageState extends State<ReviewPage> {
                   RecallDetailRow(
                     icon: Icons.calendar_today_outlined,
                     label: actionKindLabel(entry.value.kind),
-                    value:
-                        entry.value.dueAt == null || !entry.value.timeSpecified
+                    value: entry.value.anyTimeFollowUp
+                        ? formatAnyTime(
+                            entry.value.effectiveDue(DateTime.now())!,
+                            DateTime.now(),
+                          )
+                        : entry.value.dueAt == null ||
+                              !entry.value.timeSpecified
                         ? 'Set reminder time'
                         : formatDue(entry.value.dueAt),
                     onTap: busy ? null : () => pickDate(entry.value),
@@ -3436,11 +3960,13 @@ class _Draft {
   DateTime? dueAt;
   bool timeSpecified = false;
   int reminderMinutes = 0;
+  String? scheduleWarning;
   final List<DateTime> choices = [];
   _Draft(Map<String, dynamic> json) {
     title = TextEditingController(text: '${json['title'] ?? ''}');
     kind = '${json['kind'] ?? 'follow_up'}';
     dueAt = DateTime.tryParse('${json['dueAt'] ?? ''}');
+    scheduleWarning = json['scheduleWarning'] as String?;
     timeSpecified =
         json['timeSpecified'] == true ||
         (json['timeSpecified'] == null && dueAt != null);
@@ -3450,5 +3976,17 @@ class _Draft {
       if (date != null) choices.add(date);
     }
   }
+  bool get anyTimeFollowUp =>
+      kind == 'follow_up' &&
+      !timeSpecified &&
+      choices.length <= 1 &&
+      (dueAt != null || scheduleWarning == null);
+  DateTime? effectiveDue(DateTime now) {
+    if (dueAt != null || !anyTimeFollowUp) return dueAt;
+    final ist = tz.getLocation('Asia/Kolkata');
+    final today = tz.TZDateTime.from(now, ist);
+    return tz.TZDateTime(ist, today.year, today.month, today.day).toUtc();
+  }
+
   void dispose() => title.dispose();
 }

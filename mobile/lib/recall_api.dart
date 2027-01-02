@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 const configuredApiUrl = String.fromEnvironment('RECALL_API_URL');
 String get apiUrl {
@@ -25,7 +26,14 @@ String get apiUrl {
 
 class RecallApi {
   String? token;
-  RecallApi(this.token);
+  RecallApi(this.token, {bool reuseConnection = false})
+    : _sessionClient = reuseConnection
+          ? IOClient(HttpClient()..idleTimeout = const Duration(minutes: 1))
+          : null;
+
+  final http.Client? _sessionClient;
+
+  void close() => _sessionClient?.close();
 
   Future<Map<String, dynamic>> get(String route) => _request('GET', route);
   Future<Map<String, dynamic>> delete(
@@ -50,7 +58,11 @@ class RecallApi {
           if (token != null) 'Cookie': 'recall_session=$token',
         })
         ..body = body == null ? '' : jsonEncode(body);
-      final client = http.Client();
+      final trackTiming =
+          (route == 'extract' || route == 'save') &&
+          const bool.fromEnvironment('RECALL_ANDROID_STT_PILOT');
+      final elapsed = trackTiming ? (Stopwatch()..start()) : null;
+      final client = _sessionClient ?? http.Client();
       late http.StreamedResponse streamed;
       late String raw;
       try {
@@ -59,7 +71,19 @@ class RecallApi {
             .timeout(const Duration(seconds: 25));
         raw = await streamed.stream.bytesToString();
       } finally {
-        client.close();
+        if (_sessionClient == null) client.close();
+      }
+      if (elapsed != null) {
+        final stages = RegExp(
+          r'(?:request|auth|budget|extract|provider|contacts|write|postwrite|guard|total);dur=\d+',
+        ).allMatches(streamed.headers['server-timing'] ?? '').map((m) => m[0]);
+        final region = RegExp(
+          r'^[a-z0-9]+::([a-z0-9]+)::',
+        ).firstMatch(streamed.headers['x-vercel-id'] ?? '')?[1];
+        debugPrint(
+          'Recall${route == 'save' ? 'Write' : 'Extract'}Timing http_ms=${elapsed.elapsedMilliseconds} '
+          'region=${region ?? "unknown"} ${stages.join(" ")}',
+        );
       }
       final data = jsonDecode(raw);
       if (streamed.statusCode >= 400) {

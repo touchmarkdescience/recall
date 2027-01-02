@@ -52,7 +52,21 @@ class LocalReminders extends ChangeNotifier {
   static const actionCategory = 'recall_followup_actions';
   final FlutterLocalNotificationsPlugin plugin;
   bool ready = false, enabled = false, exact = false, channelBlocked = false;
-  int scheduledCount = 0, untimedCount = 0, fallbackCount = 0;
+  int scheduledCount = 0, missingRequiredTimeCount = 0, fallbackCount = 0;
+  bool _hasPendingAlerts = false;
+
+  String? get phoneWarning {
+    if (_hasPendingAlerts) {
+      if (!enabled || channelBlocked) {
+        return 'Notifications are off on this phone.';
+      }
+      if (!exact) {
+        return 'Precise alarms are off; reminder timing may be delayed.';
+      }
+    }
+    return error;
+  }
+
   String? error;
   DateTime? nextAt, testAt;
   String? activeAccount;
@@ -306,6 +320,66 @@ class LocalReminders extends ChangeNotifier {
     }
   }
 
+  Future<void> applyWatchAction(
+    String account,
+    RecallAction action,
+    String kind,
+    DateTime requestedAt,
+  ) {
+    _queue = _queue.catchError((_) {}).then((_) async {
+      if (activeAccount != account ||
+          await actionStore.storage.read(
+                key: NotificationActionStore.accountKey,
+              ) !=
+              account) {
+        throw StateError('Open Recall on your iPhone and sync again.');
+      }
+      final payload = ReminderPayload(
+        account,
+        action.id,
+        action.title,
+        action.contactName.isEmpty
+            ? action.title
+            : '${action.contactName}: ${action.title}',
+        action.kind,
+        dueAt: action.dueAt?.toUtc().toIso8601String(),
+      );
+      final previous = await actionStore.read(account, action.id);
+      if (kind == 'complete') {
+        await actionStore.write(payload, {'done': true});
+        action.status = 'done';
+        await plugin.cancel(id: _id(account, action.id));
+      } else {
+        if (previous['done'] == true) {
+          throw StateError('This action is already completed.');
+        }
+        await refreshStatus();
+        if (!enabled || channelBlocked) {
+          throw StateError(
+            'Enable notifications in Recall on your iPhone before snoozing.',
+          );
+        }
+        final at = requestedAt.add(const Duration(minutes: 5));
+        if (!at.isAfter(DateTime.now())) {
+          throw StateError(
+            'That snooze expired while disconnected. Tap snooze again.',
+          );
+        }
+        if (at.isAfter(DateTime.now().add(const Duration(minutes: 6)))) {
+          throw StateError(
+            'The Watch time differs from your iPhone. Sync the clocks and retry.',
+          );
+        }
+        await actionStore.write(payload, {
+          'snoozeAt': at.toUtc().toIso8601String(),
+        });
+        await _schedule(payload, at);
+      }
+      notifyListeners();
+    });
+    return _queue;
+  }
+
   Future<void> sync(String userId, List<RecallAction> actions) {
     if (!ready) return Future.value();
     // Serialize reloads, permission returns, saves and completions.
@@ -330,18 +404,18 @@ class LocalReminders extends ChangeNotifier {
         value: userId,
       );
       await refreshStatus();
-      untimedCount = actions
-          .where(
-            (a) =>
-                a.status == 'pending' && (a.dueAt == null || !a.timeSpecified),
-          )
-          .length;
       final wanted = <int>{};
       final states = await actionStore.records(userId);
       final now = DateTime.now();
       final eligible = actions
           .where((a) => states[a.id]?['done'] != true)
           .toList();
+      // Follow-ups can be date-only or unscheduled, including older records.
+      missingRequiredTimeCount = eligible.where((action) {
+        return action.status == 'pending' &&
+            (action.kind == 'meeting' || action.kind == 'reminder') &&
+            (action.dueAt == null || !action.timeSpecified);
+      }).length;
       final snoozed = <String, DateTime>{};
       for (final action in eligible) {
         final saved = states[action.id];
@@ -371,6 +445,7 @@ class LocalReminders extends ChangeNotifier {
         for (final action in eligible.where((a) => snoozed.containsKey(a.id)))
           PlannedReminder(action, snoozed[action.id]!, false),
       ]..sort((a, b) => a.at.compareTo(b.at));
+      _hasPendingAlerts = plans.isNotEmpty;
       fallbackCount = plans.where((p) => p.leadTimePassed).length;
       nextAt = null;
       if (enabled && !channelBlocked) {
@@ -458,6 +533,10 @@ class LocalReminders extends ChangeNotifier {
     if (ready) await plugin.cancelAll();
     activeAccount = null;
     scheduledCount = 0;
+    missingRequiredTimeCount = 0;
+    fallbackCount = 0;
+    _hasPendingAlerts = false;
+    error = null;
     nextAt = null;
     testAt = null;
     notifyListeners();

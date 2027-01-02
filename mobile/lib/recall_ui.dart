@@ -38,12 +38,13 @@ class RecallSurface extends StatelessWidget {
 }
 
 class RecallBrand extends StatelessWidget {
-  final VoidCallback? onNotifications, onSettings;
+  final VoidCallback? onNotifications, onSettings, onHowToUse;
   final bool centered;
   const RecallBrand({
     super.key,
     this.onNotifications,
     this.onSettings,
+    this.onHowToUse,
     this.centered = false,
   });
   @override
@@ -63,7 +64,14 @@ class RecallBrand extends StatelessWidget {
           letterSpacing: -1,
         ),
       ),
-      if (onNotifications != null || onSettings != null) const Spacer(),
+      if (onNotifications != null || onSettings != null || onHowToUse != null)
+        const Spacer(),
+      if (onHowToUse != null)
+        IconButton(
+          tooltip: 'How to use Recall',
+          onPressed: onHowToUse,
+          icon: const Icon(Icons.help_outline_rounded, color: recallInk),
+        ),
       if (onNotifications != null)
         IconButton(
           tooltip: 'Phone reminders',
