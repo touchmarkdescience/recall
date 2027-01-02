@@ -2,6 +2,7 @@ import 'server-only';
 import { isIP } from 'node:net';
 import { NextResponse } from 'next/server';
 import { cloud, cloudConfigured } from './cloud';
+import { requestSessionHash } from './auth';
 import { db } from './db';
 import { reserveSqlite } from './securityStore';
 import { validateSignupProof } from './nativeCaptcha';
@@ -47,6 +48,38 @@ async function reserve(rules:BudgetRule[]){
   }catch{throw new SecurityError('Security checks are temporarily unavailable. Your input is kept; retry shortly.',503);}
   if(!result.allowed)throw new SecurityError('Too many requests. Your input is kept; please try again later.',429,Math.max(1,Math.ceil(result.retryAfter)));
 }
+// Undefined selects the existing guard and session lookup during rollout.
+export async function authorizeCloudSave(req: Request): Promise<{id: string} | null | undefined> {
+  if (!abuseEnabled()) return undefined;
+  const limits = configuredLimits();
+  const tokenHash = await requestSessionHash();
+  let result: (Reservation & {userId?: string | null}) | null;
+  try {
+    const reply = await cloud().rpc('recall_authorize_save', {
+      p_request_rules: [rule('request', clientAddress(req), limits.requestMinute, 60)],
+      p_token_hash: tokenHash,
+    }).abortSignal(AbortSignal.timeout(5000));
+    if (reply.error?.code === 'PGRST202') return undefined;
+    if (reply.error) throw new Error();
+    result = reply.data;
+    if (!result || typeof result.allowed !== 'boolean' || !Number.isFinite(result.retryAfter)) {
+      throw new Error();
+    }
+    if (result.allowed && !(result.userId === null ||
+      (typeof result.userId === 'string' &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(result.userId)))) {
+      throw new Error();
+    }
+  } catch {
+    throw new SecurityError('Security checks are temporarily unavailable. Your input is kept; retry shortly.', 503);
+  }
+  if (!result.allowed) {
+    throw new SecurityError('Too many requests. Your input is kept; please try again later.', 429,
+      Math.max(1, Math.ceil(result.retryAfter)));
+  }
+  return result.userId ? {id: result.userId} : null;
+}
+
 export async function protectRequest(req:Request){
   if(!abuseEnabled())return;
   const limits=configuredLimits();await reserve([rule('request',clientAddress(req),limits.requestMinute,60)]);

@@ -2,7 +2,7 @@ import { validSummaryTime } from './dailySummary';
 import { dispatchDailySummaries } from './dailySummaryDispatch';
 import { dispatchIndividualReminders } from './reminderDispatch';
 import { DispatchBudget } from './dispatchBudget';
-import { protectRequest, protectAuth, protectUserBudget, readJsonLimited, securityResponse } from './abuse';
+import { authorizeCloudSave, protectRequest, protectAuth, protectUserBudget, readJsonLimited, securityResponse } from './abuse';
 import { validReminder, reminderAt } from './reminders';
 import { safeFailure } from './serverErrors';
 import 'server-only';
@@ -22,13 +22,14 @@ type Contact={id:string;name:string;phone:string|null;created_at:string};
 type Action={id:string;user_id:string;contact_id:string|null;interaction_id:string|null;kind:string;title:string;due_at:string|null;time_specified:number;duration_minutes:number;reminder_minutes:number;status:string;created_at:string;notified_at:string|null};
 type Interaction={id:string;contact_id:string|null;summary:string;transcript:string;occurred_at:string;created_at:string};
 const response=(data:unknown,status=200)=>NextResponse.json(data,{status});
-const writeResponse=(data:unknown,operation:'save'|'action',started:number,authorized:number,written:number)=>{
+const writeResponse=(data:unknown,operation:'save'|'action',started:number,authorized:number,written:number,guardMs?:number)=>{
   const finished=performance.now();
   const timing={operation,authMs:Math.round(authorized-started),writeMs:Math.round(written-authorized),postWriteMs:Math.round(finished-written),totalMs:Math.round(finished-started)};
   // Operational durations only: no account IDs, input, tokens or credentials.
   console.info('recall_write_timing',timing);
   const result=response(data);
   result.headers.set('Server-Timing',`auth;dur=${timing.authMs}, write;dur=${timing.writeMs}, postwrite;dur=${timing.postWriteMs}, total;dur=${timing.totalMs}`);
+  if(guardMs!==undefined)result.headers.append('Server-Timing','guard;dur='+Math.round(guardMs));
   result.headers.set('Cache-Control','no-store');
   return result;
 };
@@ -97,7 +98,10 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
   try{
     if(!originOkay(req))return error('Invalid origin',403);
     const path=(await params).path.join('/');
-    await protectRequest(req);
+    const guardStarted = performance.now();
+    const saveUser = path === 'save' ? await authorizeCloudSave(req) : undefined;
+    const guardMs = saveUser === undefined ? undefined : performance.now() - guardStarted;
+    if (saveUser === undefined) await protectRequest(req);
     const body=await readJsonLimited(req);
     await protectAuth(req,path,body);
     const requestChecked = performance.now();
@@ -118,7 +122,8 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
       const token=await setSession(found.data.id);return response({ok:true,...(req.headers.get('x-recall-client')==='native'?{token}:{})});
     }
     if(path==='logout'){await clearSession();return response({ok:true})}
-    const user=await onlyMine();
+    if (saveUser === null) return error('Unauthorized',401);
+    const user=saveUser ?? await onlyMine();
     const authorized=performance.now();
     if(path==='extract'){
       const transcript=clean(body.transcript);if(transcript.length<3||transcript.length>10000)return error('Enter a note between 3 and 10,000 characters.');
@@ -175,7 +180,7 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
       syncSheetsAfterResponse(user.id);
       const contact=saved.contact||undefined;
       return writeResponse({ok:true,contactId:saved.contactId,interactionId:saved.interactionId,sheetSyncPending:saved.sheetSyncPending,
-        snapshot:{contact:contact?contactView(contact):null,interaction:interactionView(saved.interaction,contact),actions:saved.actions.map(action=>actionView(action,contact,saved.interaction.summary,saved.interaction.transcript))}},'save',started,authorized,written);
+        snapshot:{contact:contact?contactView(contact):null,interaction:interactionView(saved.interaction,contact),actions:saved.actions.map(action=>actionView(action,contact,saved.interaction.summary,saved.interaction.transcript))}},'save',started,authorized,written,guardMs);
     }
     if(path==='contact'){
       const id=clean(body.id),name=clean(body.name),phone=clean(body.phone);
