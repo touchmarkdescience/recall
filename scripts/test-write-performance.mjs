@@ -18,6 +18,26 @@ try{
  const migration=readFileSync('supabase/write-performance-migration.sql','utf8');
  await db.exec(migration);await db.exec(migration);
  await db.query("insert into recall_users(id,email,name,password_hash) values($1,'fixture@example.invalid','Fixture','not-a-password'),($2,'other@example.invalid','Other','not-a-password')",[owner,other]);
+ await check('combined Save gate charges unauthenticated attempts and rejects expired and revoked sessions',async()=>{
+  await db.exec(readFileSync('supabase/abuse-protection-migration.sql','utf8'));
+  const migration=readFileSync('supabase/save-request-security-migration.sql','utf8');
+  await db.exec(migration);await db.exec(migration);
+  await db.query("insert into recall_sessions(token_hash,user_id,expires_at) values('valid-fixture',$1,now()+interval '1 day'),('expired-fixture',$1,now()-interval '1 day')",[owner]);
+  const authorize=(key, token)=>scalar('select public.recall_authorize_save($1::jsonb,$2)',[
+    JSON.stringify([{key,limit:1,resetAt:new Date(Date.now()+60000).toISOString()}]),token
+  ]);
+  assert.equal((await authorize('tests:unauthenticated',null)).userId,null);
+  const denied=await authorize('tests:unauthenticated','valid-fixture');
+  assert.equal(denied.allowed,false);
+  assert.equal(denied.userId,undefined);
+  assert.equal((await authorize('tests:expired','expired-fixture')).userId,null);
+  assert.equal((await authorize('tests:valid','valid-fixture')).userId,owner);
+  await db.query("delete from recall_sessions where token_hash='valid-fixture'");
+  assert.equal((await authorize('tests:revoked','valid-fixture')).userId,null);
+  for(const role of ['anon','authenticated','service_role']){
+    assert.equal(await scalar("select has_function_privilege($1,'recall_authorize_save(jsonb,text)','EXECUTE')",[role]),role==='service_role');
+  }
+ });
  let saved;
  await check('save returns committed Guest rows and durable export events',async()=>{
   saved=await save();assert.equal(saved.contact,null);assert.equal(saved.contactId,null);

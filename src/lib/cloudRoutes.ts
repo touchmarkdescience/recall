@@ -2,7 +2,7 @@ import { validSummaryTime } from './dailySummary';
 import { dispatchDailySummaries } from './dailySummaryDispatch';
 import { dispatchIndividualReminders } from './reminderDispatch';
 import { DispatchBudget } from './dispatchBudget';
-import { protectRequest, protectAuth, protectUserBudget, readJsonLimited, securityResponse } from './abuse';
+import { authorizeCloudSave, protectRequest, protectAuth, protectUserBudget, readJsonLimited, securityResponse } from './abuse';
 import { validReminder, reminderAt } from './reminders';
 import { safeFailure } from './serverErrors';
 import 'server-only';
@@ -97,7 +97,8 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
   try{
     if(!originOkay(req))return error('Invalid origin',403);
     const path=(await params).path.join('/');
-    await protectRequest(req);
+    const saveUser = path === 'save' ? await authorizeCloudSave(req) : undefined;
+    if (saveUser === undefined) await protectRequest(req);
     const body=await readJsonLimited(req);
     await protectAuth(req,path,body);
     const requestChecked = performance.now();
@@ -118,7 +119,8 @@ export async function cloudPOST(req:NextRequest,{params}:Context){
       const token=await setSession(found.data.id);return response({ok:true,...(req.headers.get('x-recall-client')==='native'?{token}:{})});
     }
     if(path==='logout'){await clearSession();return response({ok:true})}
-    const user=await onlyMine();
+    if (saveUser === null) return error('Unauthorized',401);
+    const user=saveUser ?? await onlyMine();
     const authorized=performance.now();
     if(path==='extract'){
       const transcript=clean(body.transcript);if(transcript.length<3||transcript.length>10000)return error('Enter a note between 3 and 10,000 characters.');

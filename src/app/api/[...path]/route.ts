@@ -57,7 +57,7 @@ export async function POST(req:NextRequest,context:Context){
     const result=await handlePOST(req,context);
     if(!saving||result.ok)return result;
     const failure=await result.json();
-    if(failure.code==='SECURITY_CHECK')return NextResponse.json(failure,{status:result.status,headers:result.headers});
+    if(failure.code==='SECURITY_CHECK'||[401,403].includes(result.status))return NextResponse.json(failure,{status:result.status,headers:result.headers});
     if(result.status===400&&failure.error==='Choose a reminder offset from the list.')return NextResponse.json({error:'Choose an advance preset, or add a separate reminder at any date and time. Your text is kept.'},{status:400});
     if(failure.reference)return NextResponse.json({...failure,error:"Couldn't save. Your text is kept, please retry."},{status:result.status});
     return safeFailure(failure.error,'/api/save',result.status,true,req.headers.get('x-recall-reference'));
